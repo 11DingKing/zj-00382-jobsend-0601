@@ -2,6 +2,9 @@ const workerRepository = require("../repositories/workerRepository");
 const orderRepository = require("../repositories/orderRepository");
 const dispatchRecordRepository = require("../repositories/dispatchRecordRepository");
 const collisionRecordRepository = require("../repositories/collisionRecordRepository");
+const { districtRepository } = require("../repositories/districtRepository");
+
+const MAX_CROSS_DISTRICT_KM = 15;
 
 function minutesBetween(isoA, isoB) {
   return Math.abs(new Date(isoA) - new Date(isoB)) / (1000 * 60);
@@ -12,11 +15,12 @@ function isOverlapping(
   orderADuration,
   orderBStart,
   orderBDuration,
+  bufferMinutes = 15,
 ) {
   const aStart = new Date(orderAStart).getTime();
-  const aEnd = aStart + orderADuration * 60 * 1000;
-  const bStart = new Date(orderBStart).getTime();
-  const bEnd = bStart + orderBDuration * 60 * 1000;
+  const aEnd = aStart + orderADuration * 60 * 1000 + bufferMinutes * 60 * 1000;
+  const bStart = new Date(orderBStart).getTime() - bufferMinutes * 60 * 1000;
+  const bEnd = bStart + orderBDuration * 60 * 1000 + bufferMinutes * 60 * 1000;
   return aStart < bEnd && bStart < aEnd;
 }
 
@@ -49,15 +53,31 @@ function checkWorkerAvailability(worker, newOrder) {
     }
   }
 
+  const pendingDispatches = dispatchRecordRepository
+    .findByWorkerId(worker.id)
+    .filter((r) => !r.response_status && r.order_id !== newOrder.id);
+  if (pendingDispatches.length > 0) {
+    for (const pd of pendingDispatches) {
+      const pendingOrder = orderRepository.findById(pd.order_id);
+      if (
+        pendingOrder &&
+        isOverlapping(
+          newOrder.expected_start_time,
+          newOrder.service_duration_minutes,
+          pendingOrder.expected_start_time,
+          pendingOrder.service_duration_minutes,
+        )
+      ) {
+        reasons.push("worker_has_pending_overlapping_dispatch");
+        break;
+      }
+    }
+  }
+
   return { available: reasons.length === 0, reasons };
 }
 
-function getCandidatesWithScores(order) {
-  const candidates = workerRepository.findEligibleForDispatch(
-    order.district_id,
-    order.service_type,
-  );
-
+function scoreCandidates(candidates, order) {
   const dispatchedWorkerIds = new Set(
     dispatchRecordRepository.findByOrderId(order.id).map((r) => r.worker_id),
   );
@@ -72,12 +92,20 @@ function getCandidatesWithScores(order) {
       const exactSkillMatch = skills.includes(order.service_type) ? 1 : 0;
       const skillCountBonus = skills.length > 0 ? 1 / skills.length : 0;
 
+      const distanceKm = w.distance_km || 0;
+      const isSameDistrict = w.is_same_district;
+
+      const distancePenalty = isSameDistrict ? 0 : Math.min(distanceKm * 3, 40);
+      const sameDistrictBonus = isSameDistrict ? 20 : 0;
+
       const availability = checkWorkerAvailability(w, order);
 
       const score =
         exactSkillMatch * 100 +
+        sameDistrictBonus +
         (1 - saturationRatio) * 50 +
         skillCountBonus * 10 -
+        distancePenalty -
         (availability.available ? 0 : 1000);
 
       return {
@@ -88,11 +116,23 @@ function getCandidatesWithScores(order) {
         maxLoad: w.max_concurrent,
         available: availability.available,
         collisionReasons: availability.reasons,
+        distanceKm,
+        isSameDistrict,
+        districtName: w.district_name,
       };
     });
 
   scored.sort((a, b) => b.score - a.score);
   return scored;
+}
+
+function getCandidatesWithScores(order) {
+  const candidates = workerRepository.findEligibleForDispatch(
+    order.district_id,
+    order.service_type,
+    MAX_CROSS_DISTRICT_KM,
+  );
+  return scoreCandidates(candidates, order);
 }
 
 const dispatchService = {
@@ -108,12 +148,16 @@ const dispatchService = {
       candidates: candidates.map((c) => ({
         worker_id: c.worker.id,
         worker_name: c.worker.name,
+        worker_district_id: c.worker.district_id,
+        worker_district_name: c.districtName,
         score: Number(c.score.toFixed(2)),
         saturation_ratio: Number(c.saturationRatio.toFixed(2)),
         current_load: c.currentLoad,
         max_load: c.maxLoad,
         available: c.available,
         collision_reasons: c.collisionReasons,
+        distance_km: Number(c.distanceKm.toFixed(2)),
+        is_same_district: c.isSameDistrict,
       })),
     };
   },
@@ -141,6 +185,13 @@ const dispatchService = {
           });
         }
       }
+      const allWorkers = candidates.length;
+      const sameDistrictAvailable = candidates.filter(
+        (c) => c.isSameDistrict && c.available,
+      ).length;
+      const crossDistrictAvailable = candidates.filter(
+        (c) => !c.isSameDistrict && c.available,
+      ).length;
       return {
         success: false,
         error: "NO_AVAILABLE_WORKER",
@@ -148,11 +199,17 @@ const dispatchService = {
           (s, c) => s + c.collisionReasons.length,
           0,
         ),
+        debug: {
+          total_eligible: allWorkers,
+          same_district_available: sameDistrictAvailable,
+          cross_district_available: crossDistrictAvailable,
+        },
       };
     }
 
     const chosen = availableCandidates[0];
     const now = new Date().toISOString();
+    const isCrossDistrict = !chosen.isSameDistrict;
 
     dispatchRecordRepository.create({
       order_id: order.id,
@@ -160,6 +217,7 @@ const dispatchService = {
       dispatched_at: now,
       response_status: null,
       is_timeout: 0,
+      is_cross_district: isCrossDistrict ? 1 : 0,
     });
 
     const updatedOrder = orderRepository.update(order.id, {
@@ -175,7 +233,10 @@ const dispatchService = {
       dispatched_to: {
         worker_id: chosen.worker.id,
         worker_name: chosen.worker.name,
+        worker_district_name: chosen.districtName,
         score: Number(chosen.score.toFixed(2)),
+        is_cross_district: isCrossDistrict,
+        distance_km: Number(chosen.distanceKm.toFixed(2)),
       },
     };
   },
@@ -185,23 +246,26 @@ const dispatchService = {
     if (!order) {
       return { success: false, error: "ORDER_NOT_FOUND" };
     }
-    const worker = workerRepository.findById(workerId);
+    const worker = workerRepository.findByIdWithDistrict(
+      workerId,
+      order.district_id,
+    );
     if (!worker) {
       return { success: false, error: "WORKER_NOT_FOUND" };
     }
-    if (worker.district_id !== order.district_id) {
+    if (worker.status !== "on_duty") {
       collisionRecordRepository.create({
         order_id: order.id,
         worker_id: workerId,
-        collision_reason: "worker_not_in_district",
+        collision_reason: "worker_off_duty",
       });
       return {
         success: false,
-        error: "WORKER_NOT_IN_DISTRICT",
+        error: "WORKER_OFF_DUTY",
         collision: true,
       };
     }
-    if (!worker.skills.includes(order.service_type)) {
+    if (!worker.skills || !worker.skills.includes(order.service_type)) {
       collisionRecordRepository.create({
         order_id: order.id,
         worker_id: workerId,
@@ -211,6 +275,26 @@ const dispatchService = {
         success: false,
         error: "WORKER_SKILL_MISMATCH",
         collision: true,
+      };
+    }
+
+    const distanceKm = districtRepository.getDistanceKm(
+      order.district_id,
+      worker.district_id,
+    );
+    const isSameDistrict = worker.district_id === order.district_id;
+    if (!isSameDistrict && distanceKm > MAX_CROSS_DISTRICT_KM) {
+      collisionRecordRepository.create({
+        order_id: order.id,
+        worker_id: workerId,
+        collision_reason: "worker_too_far",
+      });
+      return {
+        success: false,
+        error: "WORKER_TOO_FAR",
+        collision: true,
+        distance_km: Number(distanceKm.toFixed(2)),
+        max_allowed_km: MAX_CROSS_DISTRICT_KM,
       };
     }
 
@@ -246,6 +330,7 @@ const dispatchService = {
       dispatched_at: now,
       response_status: null,
       is_timeout: 0,
+      is_cross_district: isSameDistrict ? 0 : 1,
     });
 
     const updatedOrder = orderRepository.update(order.id, {
@@ -257,7 +342,12 @@ const dispatchService = {
     return {
       success: true,
       order: updatedOrder,
-      dispatched_to: { worker_id: workerId, worker_name: worker.name },
+      dispatched_to: {
+        worker_id: workerId,
+        worker_name: worker.name,
+        is_cross_district: !isSameDistrict,
+        distance_km: Number(distanceKm.toFixed(2)),
+      },
     };
   },
 
@@ -269,7 +359,7 @@ const dispatchService = {
     if (order.assigned_worker_id !== workerId) {
       return { success: false, error: "WORKER_NOT_ASSIGNED" };
     }
-    if (order.status !== "dispatched") {
+    if (!["dispatched", "redispatched"].includes(order.status)) {
       return { success: false, error: "ORDER_NOT_IN_DISPATCHED_STATUS" };
     }
 
@@ -287,6 +377,32 @@ const dispatchService = {
     const now = new Date().toISOString();
 
     if (action === "accept") {
+      const availability = checkWorkerAvailability(
+        { id: workerId, max_concurrent: 99 },
+        order,
+      );
+      if (!availability.available) {
+        for (const reason of availability.reasons) {
+          collisionRecordRepository.create({
+            order_id: order.id,
+            worker_id: workerId,
+            collision_reason: "accept_" + reason,
+          });
+        }
+        dispatchRecordRepository.update(record.id, {
+          responded_at: now,
+          response_status: "rejected",
+          is_timeout: 0,
+        });
+        const nextResult = this.redispatch(orderId, "collision_on_accept");
+        return {
+          success: false,
+          error: "COLLISION_ON_ACCEPT",
+          collision_reasons: availability.reasons,
+          redispatch_result: nextResult,
+        };
+      }
+
       dispatchRecordRepository.update(record.id, {
         responded_at: now,
         response_status: "accepted",
@@ -316,9 +432,12 @@ const dispatchService = {
     if (!order) {
       return { success: false, error: "ORDER_NOT_FOUND" };
     }
+    if (["completed", "cancelled", "in_service"].includes(order.status)) {
+      return { success: false, error: "INVALID_ORDER_STATUS_FOR_REDISPATCH" };
+    }
 
     const now = new Date().toISOString();
-    if (reason === "timeout" && order.assigned_worker_id) {
+    if (order.assigned_worker_id) {
       const record = dispatchRecordRepository.findLatestForOrderAndWorker(
         order.id,
         order.assigned_worker_id,
@@ -327,7 +446,7 @@ const dispatchService = {
         dispatchRecordRepository.update(record.id, {
           responded_at: now,
           response_status: "timeout",
-          is_timeout: 1,
+          is_timeout: reason === "timeout" ? 1 : 0,
         });
       }
     }
@@ -336,6 +455,7 @@ const dispatchService = {
     orderRepository.update(order.id, {
       status: "redispatched",
       redispatched_count: newCount,
+      assigned_worker_id: null,
     });
 
     const nextResult = this.dispatchToNext(orderId);

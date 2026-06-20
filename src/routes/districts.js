@@ -1,6 +1,6 @@
 const express = require("express");
 const { v4: uuidv4 } = require("uuid");
-const districtRepository = require("../repositories/districtRepository");
+const { districtRepository } = require("../repositories/districtRepository");
 const { success, fail } = require("../utils/response");
 
 const router = express.Router();
@@ -17,11 +17,16 @@ router.get("/:id", (req, res) => {
 });
 
 router.post("/", (req, res) => {
-  const { name } = req.body || {};
+  const { name, latitude, longitude } = req.body || {};
   if (!name) return fail(res, "NAME_REQUIRED");
   const existing = districtRepository.findByName(name);
   if (existing) return fail(res, "DISTRICT_ALREADY_EXISTS");
-  const district = districtRepository.create(uuidv4(), name);
+  const district = districtRepository.create(
+    uuidv4(),
+    name,
+    latitude || 0,
+    longitude || 0,
+  );
   success(res, { district }, "created");
 });
 

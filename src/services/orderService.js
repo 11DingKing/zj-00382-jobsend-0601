@@ -1,5 +1,5 @@
 const orderRepository = require("../repositories/orderRepository");
-const districtRepository = require("../repositories/districtRepository");
+const { districtRepository } = require("../repositories/districtRepository");
 const workerRepository = require("../repositories/workerRepository");
 
 function generateOrderNo() {

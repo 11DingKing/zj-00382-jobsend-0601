@@ -1,6 +1,6 @@
 const express = require("express");
 const workerRepository = require("../repositories/workerRepository");
-const districtRepository = require("../repositories/districtRepository");
+const { districtRepository } = require("../repositories/districtRepository");
 const { success, fail } = require("../utils/response");
 
 const router = express.Router();

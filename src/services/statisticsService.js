@@ -1,5 +1,6 @@
 const orderRepository = require("../repositories/orderRepository");
-const districtRepository = require("../repositories/districtRepository");
+const districtRepository =
+  require("../repositories/districtRepository").districtRepository;
 const dispatchRecordRepository = require("../repositories/dispatchRecordRepository");
 const collisionRecordRepository = require("../repositories/collisionRecordRepository");
 const db = require("../db/connection");
@@ -19,6 +20,7 @@ const statisticsService = {
     const districtCounts = orderRepository.getDistrictOrderCounts();
     const collisionCount = orderRepository.getCollisionCount();
     const dispatchStats = orderRepository.getTotalDispatchedAndAccepted();
+    const crossDistrictStats = dispatchRecordRepository.getCrossDistrictStats();
 
     const statusBreakdown = {};
     for (const o of allOrders) {
@@ -48,6 +50,8 @@ const statisticsService = {
 
     const dispatchToAcceptMinutes = [];
     const createdToDispatchedMinutes = [];
+    const crossDistrictDispatchToAccept = [];
+    const sameDistrictDispatchToAccept = [];
 
     for (const r of allDispatchRecords) {
       if (
@@ -55,9 +59,13 @@ const statisticsService = {
         r.dispatched_at &&
         r.responded_at
       ) {
-        dispatchToAcceptMinutes.push(
-          msBetween(r.dispatched_at, r.responded_at) / 60000,
-        );
+        const mins = msBetween(r.dispatched_at, r.responded_at) / 60000;
+        dispatchToAcceptMinutes.push(mins);
+        if (r.is_cross_district) {
+          crossDistrictDispatchToAccept.push(mins);
+        } else {
+          sameDistrictDispatchToAccept.push(mins);
+        }
       }
       if (r.order_created_at && r.dispatched_at) {
         createdToDispatchedMinutes.push(
@@ -78,6 +86,14 @@ const statisticsService = {
     const overallAcceptanceRate =
       attempts > 0 ? (acceptCount / attempts) * 100 : 0;
 
+    const crossDistrictTotal = crossDistrictStats.cross_district_count || 0;
+    const crossDistrictAccepted =
+      crossDistrictStats.cross_district_accepted || 0;
+    const crossDistrictAcceptRate =
+      crossDistrictTotal > 0
+        ? (crossDistrictAccepted / crossDistrictTotal) * 100
+        : 0;
+
     const collisionBreakdown = collisionRecordRepository.groupByReason();
 
     return {
@@ -95,6 +111,19 @@ const statisticsService = {
         overall_acceptance_rate: Number(overallAcceptanceRate.toFixed(2)),
         avg_dispatch_to_accept_minutes: avgDispatchToAcceptMinutes,
         avg_created_to_dispatched_minutes: avgCreatedToDispatchedMinutes,
+        avg_same_district_dispatch_to_accept_minutes: Number(
+          average(sameDistrictDispatchToAccept).toFixed(2),
+        ),
+        avg_cross_district_dispatch_to_accept_minutes: Number(
+          average(crossDistrictDispatchToAccept).toFixed(2),
+        ),
+      },
+      cross_district_metrics: {
+        total_cross_district_dispatches: crossDistrictTotal,
+        cross_district_accepted: crossDistrictAccepted,
+        cross_district_acceptance_rate: Number(
+          crossDistrictAcceptRate.toFixed(2),
+        ),
       },
       collision_metrics: {
         total_collision_prevented: collisionCount,
@@ -114,7 +143,6 @@ const statisticsService = {
   },
 
   getDistrictStatistics() {
-    const districtCounts = orderRepository.getDistrictOrderCounts();
     const districts = districtRepository.findAll();
 
     return districts.map((district) => {
@@ -122,7 +150,7 @@ const statisticsService = {
       const dispatchRecords = db
         .prepare(
           `
-        SELECT dr.* FROM dispatch_records dr
+        SELECT dr.*, o.created_at AS order_created_at FROM dispatch_records dr
         JOIN orders o ON dr.order_id = o.id
         WHERE o.district_id = ?
       `,
@@ -152,6 +180,16 @@ const statisticsService = {
           .map((r) => msBetween(r.dispatched_at, r.responded_at) / 60000),
       );
 
+      const avgCreatedToDispatched = average(
+        dispatchRecords
+          .filter((r) => r.order_created_at && r.dispatched_at)
+          .map((r) => msBetween(r.order_created_at, r.dispatched_at) / 60000),
+      );
+
+      const crossDistrictCount = dispatchRecords.filter(
+        (r) => r.is_cross_district,
+      ).length;
+
       const collisionCount = collisionRecordRepository.findAll().filter((c) => {
         const order = orderRepository.findById(c.order_id);
         return order && order.district_id === district.id;
@@ -169,6 +207,10 @@ const statisticsService = {
           avg_dispatch_to_accept_minutes: Number(
             avgDispatchToAccept.toFixed(2),
           ),
+          avg_created_to_dispatched_minutes: Number(
+            avgCreatedToDispatched.toFixed(2),
+          ),
+          cross_district_dispatches: crossDistrictCount,
         },
         collision_prevented: collisionCount,
       };
@@ -197,6 +239,9 @@ const statisticsService = {
         (r) => r.response_status === "rejected",
       ).length;
       const timeout = records.filter((r) => r.is_timeout).length;
+      const crossDistrictDispatches = records.filter(
+        (r) => r.is_cross_district,
+      ).length;
       const acceptanceRate = dispatched > 0 ? (accepted / dispatched) * 100 : 0;
 
       const activeOrders = orderRepository.findActiveOrdersByWorker(w.id);
@@ -209,6 +254,15 @@ const statisticsService = {
         (s, o) => s + (o.actual_duration_minutes || 0),
         0,
       );
+
+      const acceptedDispatchToAcceptMinutes = records
+        .filter(
+          (r) =>
+            r.response_status === "accepted" &&
+            r.dispatched_at &&
+            r.responded_at,
+        )
+        .map((r) => msBetween(r.dispatched_at, r.responded_at) / 60000);
 
       return {
         worker_id: w.id,
@@ -223,6 +277,10 @@ const statisticsService = {
           total_rejected: rejected,
           total_timeout: timeout,
           acceptance_rate: Number(acceptanceRate.toFixed(2)),
+          cross_district_dispatches: crossDistrictDispatches,
+          avg_response_minutes: Number(
+            average(acceptedDispatchToAcceptMinutes).toFixed(2),
+          ),
           active_orders: activeOrders.length,
           completed_orders: completedOrders.length,
           total_service_minutes: totalActualMinutes,
