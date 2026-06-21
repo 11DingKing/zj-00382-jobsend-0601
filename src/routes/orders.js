@@ -1,6 +1,6 @@
 const express = require("express");
 const orderService = require("../services/orderService");
-const dispatchRecordRepository = require("../repositories/dispatchRecordRepository");
+const dispatchService = require("../services/dispatchService");
 const collisionRecordRepository = require("../repositories/collisionRecordRepository");
 const { success, fail } = require("../utils/response");
 
@@ -31,16 +31,20 @@ router.get("/", (req, res) => {
 });
 
 router.get("/:id", (req, res) => {
-  const result = orderService.getOrderDetail(req.params.id);
-  if (!result.success) return fail(res, result.error, "", 404);
-  const dispatchRecords = dispatchRecordRepository.findByOrderId(req.params.id);
-  const collisionRecords = collisionRecordRepository.findAll({
-    orderId: req.params.id,
-  });
+  const dispatchResult = dispatchService.getOrderDispatchDetail(req.params.id);
+  if (!dispatchResult.success) {
+    return fail(res, dispatchResult.error, "", 404);
+  }
   success(res, {
-    order: result.order,
-    dispatch_records: dispatchRecords,
-    collision_records: collisionRecords,
+    order: dispatchResult.order,
+    current_assignee: dispatchResult.current_assignee,
+    final_assignee: dispatchResult.final_assignee,
+    dispatch_rounds: dispatchResult.dispatch_rounds,
+    total_rounds: dispatchResult.total_rounds,
+    has_redispatched: dispatchResult.has_redispatched,
+    dispatch_history: dispatchResult.dispatch_history,
+    interventions: dispatchResult.interventions,
+    collision_records: dispatchResult.collision_records,
   });
 });
 

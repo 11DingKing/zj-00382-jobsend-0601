@@ -49,12 +49,26 @@ const statisticsService = {
       )
       .all();
 
+    const successfulRecords = allDispatchRecords.filter(
+      (r) => r.is_success === 1,
+    );
+    const orderIdToFirstDispatch = {};
+    for (const r of allDispatchRecords) {
+      if (
+        !orderIdToFirstDispatch[r.order_id] ||
+        new Date(r.dispatched_at) <
+          new Date(orderIdToFirstDispatch[r.order_id].dispatched_at)
+      ) {
+        orderIdToFirstDispatch[r.order_id] = r;
+      }
+    }
+
     const dispatchToAcceptMinutes = [];
     const createdToDispatchedMinutes = [];
     const crossDistrictDispatchToAccept = [];
     const sameDistrictDispatchToAccept = [];
 
-    for (const r of allDispatchRecords) {
+    for (const r of successfulRecords) {
       if (
         r.response_status === "accepted" &&
         r.dispatched_at &&
@@ -68,9 +82,17 @@ const statisticsService = {
           sameDistrictDispatchToAccept.push(mins);
         }
       }
-      if (r.order_created_at && r.dispatched_at) {
+      const firstDispatch = orderIdToFirstDispatch[r.order_id];
+      if (
+        firstDispatch &&
+        firstDispatch.order_created_at &&
+        firstDispatch.dispatched_at
+      ) {
         createdToDispatchedMinutes.push(
-          msBetween(r.order_created_at, r.dispatched_at) / 60000,
+          msBetween(
+            firstDispatch.order_created_at,
+            firstDispatch.dispatched_at,
+          ) / 60000,
         );
       }
     }
@@ -84,8 +106,15 @@ const statisticsService = {
 
     const attempts = dispatchStats.total_dispatch_attempts || 0;
     const acceptCount = dispatchStats.total_accepted_dispatches || 0;
-    const overallAcceptanceRate =
+    const singleAttemptAcceptanceRate =
       attempts > 0 ? (acceptCount / attempts) * 100 : 0;
+
+    const totalDispatchedOrders = dispatchStats.total_dispatched_orders || 0;
+    const finalSuccessCount = successfulRecords.length;
+    const finalSuccessRate =
+      totalDispatchedOrders > 0
+        ? (finalSuccessCount / totalDispatchedOrders) * 100
+        : 0;
 
     const crossDistrictTotal = crossDistrictStats.cross_district_count || 0;
     const crossDistrictAccepted =
@@ -203,8 +232,12 @@ const statisticsService = {
       dispatch_metrics: {
         total_dispatch_attempts: attempts,
         total_accepted_attempts: acceptCount,
-        total_dispatched_orders: dispatchStats.total_dispatched_orders || 0,
-        overall_acceptance_rate: Number(overallAcceptanceRate.toFixed(2)),
+        total_dispatched_orders: totalDispatchedOrders,
+        total_final_success_orders: finalSuccessCount,
+        single_attempt_acceptance_rate: Number(
+          singleAttemptAcceptanceRate.toFixed(2),
+        ),
+        final_success_rate: Number(finalSuccessRate.toFixed(2)),
         avg_dispatch_to_accept_minutes: avgDispatchToAcceptMinutes,
         avg_created_to_dispatched_minutes: avgCreatedToDispatchedMinutes,
         avg_same_district_dispatch_to_accept_minutes: Number(
@@ -309,15 +342,38 @@ const statisticsService = {
         statusBreakdown[o.status] = (statusBreakdown[o.status] || 0) + 1;
       }
 
+      const successfulRecords = dispatchRecords.filter(
+        (r) => r.is_success === 1,
+      );
+      const orderIdToFirstDispatch = {};
+      for (const r of dispatchRecords) {
+        if (
+          !orderIdToFirstDispatch[r.order_id] ||
+          new Date(r.dispatched_at) <
+            new Date(orderIdToFirstDispatch[r.order_id].dispatched_at)
+        ) {
+          orderIdToFirstDispatch[r.order_id] = r;
+        }
+      }
+
       const dispatchedCount = dispatchRecords.length;
       const acceptedCount = dispatchRecords.filter(
         (r) => r.response_status === "accepted",
       ).length;
-      const acceptanceRate =
+      const singleAttemptAcceptanceRate =
         dispatchedCount > 0 ? (acceptedCount / dispatchedCount) * 100 : 0;
 
+      const districtDispatchedOrders = new Set(
+        dispatchRecords.map((r) => r.order_id),
+      ).size;
+      const finalSuccessCount = successfulRecords.length;
+      const finalSuccessRate =
+        districtDispatchedOrders > 0
+          ? (finalSuccessCount / districtDispatchedOrders) * 100
+          : 0;
+
       const avgDispatchToAccept = average(
-        dispatchRecords
+        successfulRecords
           .filter(
             (r) =>
               r.response_status === "accepted" &&
@@ -328,8 +384,9 @@ const statisticsService = {
       );
 
       const avgCreatedToDispatched = average(
-        dispatchRecords
-          .filter((r) => r.order_created_at && r.dispatched_at)
+        successfulRecords
+          .map((r) => orderIdToFirstDispatch[r.order_id])
+          .filter((r) => r && r.order_created_at && r.dispatched_at)
           .map((r) => msBetween(r.order_created_at, r.dispatched_at) / 60000),
       );
 
@@ -378,7 +435,12 @@ const statisticsService = {
         dispatch_metrics: {
           dispatch_attempts: dispatchedCount,
           accepted_attempts: acceptedCount,
-          acceptance_rate: Number(acceptanceRate.toFixed(2)),
+          single_attempt_acceptance_rate: Number(
+            singleAttemptAcceptanceRate.toFixed(2),
+          ),
+          final_success_rate: Number(finalSuccessRate.toFixed(2)),
+          total_dispatched_orders: districtDispatchedOrders,
+          total_final_success_orders: finalSuccessCount,
           avg_dispatch_to_accept_minutes: Number(
             avgDispatchToAccept.toFixed(2),
           ),
@@ -459,7 +521,11 @@ const statisticsService = {
       const crossDistrictDispatches = records.filter(
         (r) => r.is_cross_district,
       ).length;
-      const acceptanceRate = dispatched > 0 ? (accepted / dispatched) * 100 : 0;
+      const singleAttemptAcceptanceRate =
+        dispatched > 0 ? (accepted / dispatched) * 100 : 0;
+
+      const successfulRecords = records.filter((r) => r.is_success === 1);
+      const finalSuccessCount = successfulRecords.length;
 
       const manualDispatches = records.filter(
         (r) => r.is_manual_dispatch,
@@ -494,7 +560,7 @@ const statisticsService = {
         0,
       );
 
-      const acceptedDispatchToAcceptMinutes = records
+      const acceptedDispatchToAcceptMinutes = successfulRecords
         .filter(
           (r) =>
             r.response_status === "accepted" &&
@@ -515,7 +581,10 @@ const statisticsService = {
           total_accepted: accepted,
           total_rejected: rejected,
           total_timeout: timeout,
-          acceptance_rate: Number(acceptanceRate.toFixed(2)),
+          single_attempt_acceptance_rate: Number(
+            singleAttemptAcceptanceRate.toFixed(2),
+          ),
+          final_success_count: finalSuccessCount,
           cross_district_dispatches: crossDistrictDispatches,
           avg_response_minutes: Number(
             average(acceptedDispatchToAcceptMinutes).toFixed(2),

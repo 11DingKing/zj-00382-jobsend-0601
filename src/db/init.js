@@ -141,6 +141,28 @@ function addColumnsIfNotExist() {
     db.exec("ALTER TABLE dispatch_records ADD COLUMN intervention_id TEXT");
     console.log("Added column: dispatch_records.intervention_id");
   }
+  if (!drCols.includes("round_number")) {
+    db.exec(
+      "ALTER TABLE dispatch_records ADD COLUMN round_number INTEGER NOT NULL DEFAULT 1",
+    );
+    console.log("Added column: dispatch_records.round_number");
+  }
+  if (!drCols.includes("is_active")) {
+    db.exec(
+      "ALTER TABLE dispatch_records ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
+    );
+    console.log("Added column: dispatch_records.is_active");
+  }
+  if (!drCols.includes("rejection_reason")) {
+    db.exec("ALTER TABLE dispatch_records ADD COLUMN rejection_reason TEXT");
+    console.log("Added column: dispatch_records.rejection_reason");
+  }
+  if (!drCols.includes("is_success")) {
+    db.exec(
+      "ALTER TABLE dispatch_records ADD COLUMN is_success INTEGER NOT NULL DEFAULT 0",
+    );
+    console.log("Added column: dispatch_records.is_success");
+  }
   console.log("Column migration complete.");
 }
 
@@ -713,8 +735,8 @@ function seedData() {
     .forEach((r) => (orderNoToId[r.order_no] = r.id));
 
   const dispatchStmt = db.prepare(`
-    INSERT OR IGNORE INTO dispatch_records (id, order_id, worker_id, dispatched_at, responded_at, response_status, is_timeout, is_cross_district)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT OR IGNORE INTO dispatch_records (id, order_id, worker_id, dispatched_at, responded_at, response_status, is_timeout, is_cross_district, round_number, is_active, rejection_reason, is_success)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   dispatchStmt.run(
     uuidv4(),
@@ -725,6 +747,10 @@ function seedData() {
     "accepted",
     0,
     0,
+    1,
+    1,
+    null,
+    1,
   );
   dispatchStmt.run(
     uuidv4(),
@@ -735,6 +761,10 @@ function seedData() {
     "accepted",
     0,
     0,
+    1,
+    1,
+    null,
+    1,
   );
   dispatchStmt.run(
     uuidv4(),
@@ -745,6 +775,10 @@ function seedData() {
     "accepted",
     0,
     0,
+    1,
+    1,
+    null,
+    1,
   );
   dispatchStmt.run(
     uuidv4(),
@@ -754,6 +788,10 @@ function seedData() {
     null,
     null,
     0,
+    0,
+    1,
+    1,
+    null,
     0,
   );
   dispatchStmt.run(
@@ -765,6 +803,10 @@ function seedData() {
     "rejected",
     0,
     0,
+    1,
+    0,
+    "worker_rejected",
+    0,
   );
   dispatchStmt.run(
     uuidv4(),
@@ -774,6 +816,10 @@ function seedData() {
     null,
     null,
     0,
+    0,
+    2,
+    1,
+    null,
     0,
   );
   dispatchStmt.run(
@@ -785,6 +831,10 @@ function seedData() {
     "accepted",
     0,
     0,
+    1,
+    1,
+    null,
+    1,
   );
   dispatchStmt.run(
     uuidv4(),
@@ -795,6 +845,10 @@ function seedData() {
     "accepted",
     0,
     0,
+    1,
+    1,
+    null,
+    1,
   );
   dispatchStmt.run(
     uuidv4(),
@@ -804,6 +858,10 @@ function seedData() {
     null,
     null,
     0,
+    0,
+    1,
+    1,
+    null,
     0,
   );
 

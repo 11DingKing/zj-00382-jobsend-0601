@@ -17,8 +17,11 @@ function getWorkerPerformance(workerId) {
     (r) => r.response_status === "rejected",
   ).length;
   const timeout = records.filter((r) => r.is_timeout).length;
-  const acceptanceRate =
+  const singleAttemptAcceptanceRate =
     totalDispatched > 0 ? (accepted / totalDispatched) * 100 : 0;
+
+  const successfulRecords = records.filter((r) => r.is_success === 1);
+  const finalSuccessCount = successfulRecords.length;
 
   const completedOrders = orderRepository.findAll({
     workerId,
@@ -27,7 +30,7 @@ function getWorkerPerformance(workerId) {
   const totalCompleted = completedOrders.length;
 
   const avgResponseMinutes = (() => {
-    const acceptedOnes = records.filter(
+    const acceptedOnes = successfulRecords.filter(
       (r) =>
         r.response_status === "accepted" && r.dispatched_at && r.responded_at,
     );
@@ -58,7 +61,11 @@ function getWorkerPerformance(workerId) {
     total_accepted: accepted,
     total_rejected: rejected,
     total_timeout: timeout,
-    acceptance_rate: Number(acceptanceRate.toFixed(2)),
+    single_attempt_acceptance_rate: Number(
+      singleAttemptAcceptanceRate.toFixed(2),
+    ),
+    acceptance_rate: Number(singleAttemptAcceptanceRate.toFixed(2)),
+    final_success_count: finalSuccessCount,
     total_completed_orders: totalCompleted,
     avg_response_minutes: Number(avgResponseMinutes.toFixed(2)),
     avg_service_minutes: Number(avgServiceMinutes.toFixed(2)),
@@ -140,9 +147,13 @@ function scoreCandidates(candidates, order, skippedWorkerIds = new Set()) {
   const dispatchedWorkerIds = new Set(
     dispatchRecordRepository.findByOrderId(order.id).map((r) => r.worker_id),
   );
+  const rejectedWorkerIds = new Set(
+    dispatchRecordRepository.findRejectedWorkerIdsByOrderId(order.id),
+  );
 
   const scored = candidates
     .filter((w) => !dispatchedWorkerIds.has(w.id))
+    .filter((w) => !rejectedWorkerIds.has(w.id))
     .map((w) => {
       const currentLoad = getWorkerCurrentLoad(w.id, order.id);
       const saturationRatio =
@@ -306,6 +317,8 @@ const dispatchService = {
     const now = new Date().toISOString();
     const isCrossDistrict = !chosen.isSameDistrict;
 
+    dispatchRecordRepository.markAllInactiveForOrder(order.id);
+
     dispatchRecordRepository.create({
       order_id: order.id,
       worker_id: chosen.worker.id,
@@ -313,6 +326,7 @@ const dispatchService = {
       response_status: null,
       is_timeout: 0,
       is_cross_district: isCrossDistrict ? 1 : 0,
+      is_active: 1,
     });
 
     const updatedOrder = orderRepository.update(order.id, {
@@ -419,6 +433,9 @@ const dispatchService = {
     }
 
     const now = new Date().toISOString();
+
+    dispatchRecordRepository.markAllInactiveForOrder(order.id);
+
     dispatchRecordRepository.create({
       order_id: order.id,
       worker_id: workerId,
@@ -426,6 +443,7 @@ const dispatchService = {
       response_status: null,
       is_timeout: 0,
       is_cross_district: isSameDistrict ? 0 : 1,
+      is_active: 1,
     });
 
     const updatedOrder = orderRepository.update(order.id, {
@@ -446,7 +464,7 @@ const dispatchService = {
     };
   },
 
-  workerRespond(orderId, workerId, action) {
+  workerRespond(orderId, workerId, action, options = {}) {
     const order = orderRepository.findById(orderId);
     if (!order) {
       return { success: false, error: "ORDER_NOT_FOUND" };
@@ -468,6 +486,9 @@ const dispatchService = {
     if (record.response_status) {
       return { success: false, error: "ALREADY_RESPONDED" };
     }
+    if (!record.is_active) {
+      return { success: false, error: "DISPATCH_RECORD_NOT_ACTIVE" };
+    }
 
     const now = new Date().toISOString();
 
@@ -488,6 +509,8 @@ const dispatchService = {
           responded_at: now,
           response_status: "rejected",
           is_timeout: 0,
+          is_active: 0,
+          rejection_reason: "collision_on_accept",
         });
         const nextResult = this.redispatch(orderId, "collision_on_accept");
         return {
@@ -502,6 +525,8 @@ const dispatchService = {
         responded_at: now,
         response_status: "accepted",
         is_timeout: 0,
+        is_active: 1,
+        is_success: 1,
       });
       const updatedOrder = orderRepository.update(order.id, {
         status: "accepted",
@@ -511,12 +536,15 @@ const dispatchService = {
     }
 
     if (action === "reject") {
+      const rejectionReason = options.rejection_reason || "worker_rejected";
       dispatchRecordRepository.update(record.id, {
         responded_at: now,
         response_status: "rejected",
         is_timeout: 0,
+        is_active: 0,
+        rejection_reason: rejectionReason,
       });
-      return this.redispatch(orderId, "worker_rejected");
+      return this.redispatch(orderId, rejectionReason);
     }
 
     return { success: false, error: "INVALID_ACTION" };
@@ -542,9 +570,13 @@ const dispatchService = {
           responded_at: now,
           response_status: "timeout",
           is_timeout: reason === "timeout" ? 1 : 0,
+          is_active: 0,
+          rejection_reason: reason,
         });
       }
     }
+
+    dispatchRecordRepository.markAllInactiveForOrder(order.id);
 
     const newCount = (order.redispatched_count || 0) + 1;
     orderRepository.update(order.id, {
@@ -646,6 +678,24 @@ const dispatchService = {
     const now = new Date().toISOString();
     const beforeWorkerId = order.assigned_worker_id || null;
 
+    if (beforeWorkerId) {
+      const oldRecord = dispatchRecordRepository.findLatestForOrderAndWorker(
+        order.id,
+        beforeWorkerId,
+      );
+      if (oldRecord && !oldRecord.response_status) {
+        dispatchRecordRepository.update(oldRecord.id, {
+          responded_at: now,
+          response_status: "rejected",
+          is_timeout: 0,
+          is_active: 0,
+          rejection_reason: options.reason || "manual_reassign",
+        });
+      }
+    }
+
+    dispatchRecordRepository.markAllInactiveForOrder(order.id);
+
     const intervention = manualInterventionRepository.create({
       order_id: orderId,
       intervention_type: "manual_assign",
@@ -667,6 +717,7 @@ const dispatchService = {
       is_cross_district: isSameDistrict ? 0 : 1,
       is_manual_dispatch: 1,
       intervention_id: intervention.id,
+      is_active: 1,
     });
 
     const updatedOrder = orderRepository.update(order.id, {
@@ -748,6 +799,7 @@ const dispatchService = {
 
     const now = new Date().toISOString();
     const beforeWorkerId = order.assigned_worker_id || null;
+    const rejectionReason = options.reason || "manual_redispatch";
 
     if (order.assigned_worker_id) {
       const record = dispatchRecordRepository.findLatestForOrderAndWorker(
@@ -759,9 +811,13 @@ const dispatchService = {
           responded_at: now,
           response_status: "rejected",
           is_timeout: 0,
+          is_active: 0,
+          rejection_reason: rejectionReason,
         });
       }
     }
+
+    dispatchRecordRepository.markAllInactiveForOrder(order.id);
 
     const newCount = (order.redispatched_count || 0) + 1;
     orderRepository.update(order.id, {
@@ -791,7 +847,7 @@ const dispatchService = {
       order_id: orderId,
       intervention_type: "manual_redispatch",
       dispatcher_name: options.dispatcher_name || null,
-      reason: options.reason || "手动改派",
+      reason: rejectionReason,
       before_worker_id: beforeWorkerId,
       after_worker_id: chosen.worker.id,
       created_at: now,
@@ -808,6 +864,7 @@ const dispatchService = {
       is_cross_district: isCrossDistrict ? 1 : 0,
       is_manual_dispatch: 1,
       intervention_id: intervention.id,
+      is_active: 1,
     });
 
     const updatedOrder = orderRepository.update(order.id, {
@@ -859,6 +916,92 @@ const dispatchService = {
       success: true,
       interventions,
       total: interventions.length,
+    };
+  },
+
+  getOrderDispatchDetail(orderId) {
+    const order = orderRepository.findById(orderId);
+    if (!order) {
+      return { success: false, error: "ORDER_NOT_FOUND" };
+    }
+
+    const currentDispatch =
+      dispatchRecordRepository.findActiveByOrderId(orderId);
+    const successfulDispatch =
+      dispatchRecordRepository.findSuccessfulByOrderId(orderId);
+    const dispatchHistory =
+      dispatchRecordRepository.findHistoryByOrderId(orderId);
+    const interventions = manualInterventionRepository.findByOrderId(orderId);
+    const collisionRecords = collisionRecordRepository.findAll({
+      orderId,
+    });
+
+    const enrichedHistory = dispatchHistory.map((record) => ({
+      ...record,
+      is_current: record.is_active === 1,
+      is_successful: record.is_success === 1,
+    }));
+
+    let currentAssignee = null;
+    if (currentDispatch) {
+      currentAssignee = {
+        worker_id: currentDispatch.worker_id,
+        worker_name: currentDispatch.worker_name,
+        worker_district_name: currentDispatch.worker_district_name,
+        dispatched_at: currentDispatch.dispatched_at,
+        responded_at: currentDispatch.responded_at,
+        response_status: currentDispatch.response_status,
+        round_number: currentDispatch.round_number,
+        is_manual_dispatch: currentDispatch.is_manual_dispatch === 1,
+      };
+    }
+
+    let finalAssignee = null;
+    if (successfulDispatch) {
+      finalAssignee = {
+        worker_id: successfulDispatch.worker_id,
+        worker_name: successfulDispatch.worker_name,
+        worker_district_name: successfulDispatch.worker_district_name,
+        dispatched_at: successfulDispatch.dispatched_at,
+        responded_at: successfulDispatch.responded_at,
+        accepted_at: successfulDispatch.responded_at,
+        round_number: successfulDispatch.round_number,
+      };
+    }
+
+    const rounds = [];
+    for (let i = 1; i <= dispatchHistory.length; i++) {
+      const roundRecords = dispatchHistory.filter((r) => r.round_number === i);
+      if (roundRecords.length > 0) {
+        const roundRecord = roundRecords[0];
+        rounds.push({
+          round_number: i,
+          worker_id: roundRecord.worker_id,
+          worker_name: roundRecord.worker_name,
+          dispatched_at: roundRecord.dispatched_at,
+          responded_at: roundRecord.responded_at,
+          response_status: roundRecord.response_status,
+          is_timeout: roundRecord.is_timeout === 1,
+          rejection_reason: roundRecord.rejection_reason,
+          is_cross_district: roundRecord.is_cross_district === 1,
+          is_manual_dispatch: roundRecord.is_manual_dispatch === 1,
+          is_success: roundRecord.is_success === 1,
+          is_active: roundRecord.is_active === 1,
+        });
+      }
+    }
+
+    return {
+      success: true,
+      order,
+      current_assignee: currentAssignee,
+      final_assignee: finalAssignee,
+      dispatch_rounds: rounds,
+      dispatch_history: enrichedHistory,
+      total_rounds: rounds.length,
+      has_redispatched: rounds.length > 1,
+      interventions,
+      collision_records: collisionRecords,
     };
   },
 };

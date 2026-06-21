@@ -42,7 +42,7 @@ router.post("/orders/:orderId/dispatch", (req, res) => {
 });
 
 router.post("/orders/:orderId/respond", (req, res) => {
-  const { worker_id, action } = req.body || {};
+  const { worker_id, action, rejection_reason } = req.body || {};
   if (!worker_id || !action) {
     return fail(res, "WORKER_ID_AND_ACTION_REQUIRED");
   }
@@ -53,6 +53,7 @@ router.post("/orders/:orderId/respond", (req, res) => {
     req.params.orderId,
     worker_id,
     action,
+    { rejection_reason },
   );
   if (!result.success) return fail(res, result.error, "", 400);
   success(res, result, `worker_${action}ed`);
@@ -124,6 +125,12 @@ router.get("/interventions", (req, res) => {
     districtId: district_id,
   });
   if (!result.success) return fail(res, result.error, "", 400);
+  success(res, result);
+});
+
+router.get("/orders/:orderId/detail", (req, res) => {
+  const result = dispatchService.getOrderDispatchDetail(req.params.orderId);
+  if (!result.success) return fail(res, result.error, "", 404);
   success(res, result);
 });
 
