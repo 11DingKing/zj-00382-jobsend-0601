@@ -75,8 +75,8 @@ const orderRepository = {
         service_type, address, expected_start_time, service_duration_minutes,
         status, assigned_worker_id, accepted_at, service_started_at, service_ended_at,
         actual_duration_minutes, created_at, dispatched_at, completed_at, cancelled_at,
-        redispatched_count
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        redispatched_count, has_manual_intervention, first_intervention_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
     ).run(
       id,
@@ -99,6 +99,8 @@ const orderRepository = {
       data.completed_at || null,
       data.cancelled_at || null,
       data.redispatched_count || 0,
+      data.has_manual_intervention || 0,
+      data.first_intervention_at || null,
     );
     return this.findById(id);
   },
@@ -114,7 +116,8 @@ const orderRepository = {
         service_type = ?, address = ?, expected_start_time = ?, service_duration_minutes = ?,
         status = ?, assigned_worker_id = ?, accepted_at = ?, service_started_at = ?,
         service_ended_at = ?, actual_duration_minutes = ?, created_at = ?,
-        dispatched_at = ?, completed_at = ?, cancelled_at = ?, redispatched_count = ?
+        dispatched_at = ?, completed_at = ?, cancelled_at = ?, redispatched_count = ?,
+        has_manual_intervention = ?, first_intervention_at = ?
       WHERE id = ?
     `,
     ).run(
@@ -137,9 +140,27 @@ const orderRepository = {
       updated.completed_at,
       updated.cancelled_at,
       updated.redispatched_count,
+      updated.has_manual_intervention || 0,
+      updated.first_intervention_at || null,
       id,
     );
     return this.findById(id);
+  },
+
+  markManualIntervention(orderId) {
+    const existing = this.findById(orderId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const firstAt = existing.first_intervention_at || now;
+    db.prepare(
+      `
+      UPDATE orders SET
+        has_manual_intervention = 1,
+        first_intervention_at = ?
+      WHERE id = ?
+    `,
+    ).run(firstAt, orderId);
+    return this.findById(orderId);
   },
 
   findActiveOrdersByWorker(workerId) {

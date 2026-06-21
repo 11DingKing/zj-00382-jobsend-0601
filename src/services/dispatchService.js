@@ -2,9 +2,68 @@ const workerRepository = require("../repositories/workerRepository");
 const orderRepository = require("../repositories/orderRepository");
 const dispatchRecordRepository = require("../repositories/dispatchRecordRepository");
 const collisionRecordRepository = require("../repositories/collisionRecordRepository");
+const manualInterventionRepository = require("../repositories/manualInterventionRepository");
 const { districtRepository } = require("../repositories/districtRepository");
 
 const MAX_CROSS_DISTRICT_KM = 15;
+
+function getWorkerPerformance(workerId) {
+  const records = dispatchRecordRepository.findByWorkerId(workerId);
+  const totalDispatched = records.length;
+  const accepted = records.filter(
+    (r) => r.response_status === "accepted",
+  ).length;
+  const rejected = records.filter(
+    (r) => r.response_status === "rejected",
+  ).length;
+  const timeout = records.filter((r) => r.is_timeout).length;
+  const acceptanceRate =
+    totalDispatched > 0 ? (accepted / totalDispatched) * 100 : 0;
+
+  const completedOrders = orderRepository.findAll({
+    workerId,
+    status: "completed",
+  });
+  const totalCompleted = completedOrders.length;
+
+  const avgResponseMinutes = (() => {
+    const acceptedOnes = records.filter(
+      (r) =>
+        r.response_status === "accepted" && r.dispatched_at && r.responded_at,
+    );
+    if (!acceptedOnes.length) return 0;
+    const total = acceptedOnes.reduce((s, r) => {
+      return (
+        s +
+        Math.abs(new Date(r.responded_at) - new Date(r.dispatched_at)) / 60000
+      );
+    }, 0);
+    return total / acceptedOnes.length;
+  })();
+
+  const avgServiceMinutes = (() => {
+    const withDuration = completedOrders.filter(
+      (o) => o.actual_duration_minutes,
+    );
+    if (!withDuration.length) return 0;
+    const total = withDuration.reduce(
+      (s, o) => s + o.actual_duration_minutes,
+      0,
+    );
+    return total / withDuration.length;
+  })();
+
+  return {
+    total_dispatched: totalDispatched,
+    total_accepted: accepted,
+    total_rejected: rejected,
+    total_timeout: timeout,
+    acceptance_rate: Number(acceptanceRate.toFixed(2)),
+    total_completed_orders: totalCompleted,
+    avg_response_minutes: Number(avgResponseMinutes.toFixed(2)),
+    avg_service_minutes: Number(avgServiceMinutes.toFixed(2)),
+  };
+}
 
 function minutesBetween(isoA, isoB) {
   return Math.abs(new Date(isoA) - new Date(isoB)) / (1000 * 60);
@@ -77,7 +136,7 @@ function checkWorkerAvailability(worker, newOrder) {
   return { available: reasons.length === 0, reasons };
 }
 
-function scoreCandidates(candidates, order) {
+function scoreCandidates(candidates, order, skippedWorkerIds = new Set()) {
   const dispatchedWorkerIds = new Set(
     dispatchRecordRepository.findByOrderId(order.id).map((r) => r.worker_id),
   );
@@ -100,13 +159,30 @@ function scoreCandidates(candidates, order) {
 
       const availability = checkWorkerAvailability(w, order);
 
+      const performance = getWorkerPerformance(w.id);
+      const acceptanceBonus = (performance.acceptance_rate / 100) * 30;
+      const speedBonus =
+        performance.avg_response_minutes > 0
+          ? Math.max(0, 20 - performance.avg_response_minutes)
+          : 10;
+      const experienceBonus = Math.min(
+        performance.total_completed_orders * 0.5,
+        20,
+      );
+
+      const isSkipped = skippedWorkerIds.has(w.id);
+
       const score =
         exactSkillMatch * 100 +
         sameDistrictBonus +
         (1 - saturationRatio) * 50 +
         skillCountBonus * 10 -
-        distancePenalty -
-        (availability.available ? 0 : 1000);
+        distancePenalty +
+        acceptanceBonus +
+        speedBonus +
+        experienceBonus -
+        (availability.available ? 0 : 1000) -
+        (isSkipped ? 500 : 0);
 
       return {
         worker: w,
@@ -119,6 +195,8 @@ function scoreCandidates(candidates, order) {
         distanceKm,
         isSameDistrict,
         districtName: w.district_name,
+        isSkipped,
+        performance,
       };
     });
 
@@ -126,13 +204,19 @@ function scoreCandidates(candidates, order) {
   return scored;
 }
 
-function getCandidatesWithScores(order) {
+function getCandidatesWithScores(order, skippedWorkerIds = new Set()) {
   const candidates = workerRepository.findEligibleForDispatch(
     order.district_id,
     order.service_type,
     MAX_CROSS_DISTRICT_KM,
   );
-  return scoreCandidates(candidates, order);
+  return scoreCandidates(candidates, order, skippedWorkerIds);
+}
+
+function getSkippedWorkerIdsByOrder(orderId) {
+  const skipped =
+    manualInterventionRepository.getSkippedWorkersByOrder(orderId);
+  return new Set(skipped.map((s) => s.worker_id));
 }
 
 const dispatchService = {
@@ -141,15 +225,22 @@ const dispatchService = {
     if (!order) {
       return { success: false, error: "ORDER_NOT_FOUND" };
     }
-    const candidates = getCandidatesWithScores(order);
+    const skippedIds = getSkippedWorkerIdsByOrder(orderId);
+    const candidates = getCandidatesWithScores(order, skippedIds);
+    const skippedWorkers =
+      manualInterventionRepository.getSkippedWorkersByOrder(orderId);
+    const interventions = manualInterventionRepository.findByOrderId(orderId);
+
     return {
       success: true,
       order,
       candidates: candidates.map((c) => ({
         worker_id: c.worker.id,
         worker_name: c.worker.name,
+        worker_phone: c.worker.phone,
         worker_district_id: c.worker.district_id,
         worker_district_name: c.districtName,
+        skills: c.worker.skills || [],
         score: Number(c.score.toFixed(2)),
         saturation_ratio: Number(c.saturationRatio.toFixed(2)),
         current_load: c.currentLoad,
@@ -158,7 +249,11 @@ const dispatchService = {
         collision_reasons: c.collisionReasons,
         distance_km: Number(c.distanceKm.toFixed(2)),
         is_same_district: c.isSameDistrict,
+        is_skipped: c.isSkipped,
+        performance: c.performance,
       })),
+      skipped_workers: skippedWorkers,
+      intervention_history: interventions,
     };
   },
 
@@ -496,6 +591,275 @@ const dispatchService = {
       }
     }
     return { total: candidates.length, processed };
+  },
+
+  manualAssignWorker(orderId, workerId, options = {}) {
+    const order = orderRepository.findById(orderId);
+    if (!order) {
+      return { success: false, error: "ORDER_NOT_FOUND" };
+    }
+    const worker = workerRepository.findByIdWithDistrict(
+      workerId,
+      order.district_id,
+    );
+    if (!worker) {
+      return { success: false, error: "WORKER_NOT_FOUND" };
+    }
+    if (worker.status !== "on_duty") {
+      return { success: false, error: "WORKER_OFF_DUTY" };
+    }
+    if (!worker.skills || !worker.skills.includes(order.service_type)) {
+      return { success: false, error: "WORKER_SKILL_MISMATCH" };
+    }
+
+    const distanceKm = districtRepository.getDistanceKm(
+      order.district_id,
+      worker.district_id,
+    );
+    const isSameDistrict = worker.district_id === order.district_id;
+    if (!isSameDistrict && distanceKm > MAX_CROSS_DISTRICT_KM) {
+      return {
+        success: false,
+        error: "WORKER_TOO_FAR",
+        distance_km: Number(distanceKm.toFixed(2)),
+        max_allowed_km: MAX_CROSS_DISTRICT_KM,
+      };
+    }
+
+    const availability = checkWorkerAvailability(worker, order);
+    if (!availability.available && !options.force) {
+      return {
+        success: false,
+        error: "WORKER_NOT_AVAILABLE",
+        collision_reasons: availability.reasons,
+      };
+    }
+
+    const existing = dispatchRecordRepository.findLatestForOrderAndWorker(
+      orderId,
+      workerId,
+    );
+    if (existing && !existing.response_status) {
+      return { success: false, error: "WORKER_ALREADY_DISPATCHED" };
+    }
+
+    const now = new Date().toISOString();
+    const beforeWorkerId = order.assigned_worker_id || null;
+
+    const intervention = manualInterventionRepository.create({
+      order_id: orderId,
+      intervention_type: "manual_assign",
+      dispatcher_name: options.dispatcher_name || null,
+      reason: options.reason || "手动指定家政员",
+      before_worker_id: beforeWorkerId,
+      after_worker_id: workerId,
+      created_at: now,
+    });
+
+    orderRepository.markManualIntervention(orderId);
+
+    dispatchRecordRepository.create({
+      order_id: order.id,
+      worker_id: workerId,
+      dispatched_at: now,
+      response_status: null,
+      is_timeout: 0,
+      is_cross_district: isSameDistrict ? 0 : 1,
+      is_manual_dispatch: 1,
+      intervention_id: intervention.id,
+    });
+
+    const updatedOrder = orderRepository.update(order.id, {
+      status: "dispatched",
+      assigned_worker_id: workerId,
+      dispatched_at: now,
+    });
+
+    return {
+      success: true,
+      order: updatedOrder,
+      intervention,
+      dispatched_to: {
+        worker_id: workerId,
+        worker_name: worker.name,
+        is_cross_district: !isSameDistrict,
+        distance_km: Number(distanceKm.toFixed(2)),
+      },
+    };
+  },
+
+  skipWorker(orderId, workerId, options = {}) {
+    const order = orderRepository.findById(orderId);
+    if (!order) {
+      return { success: false, error: "ORDER_NOT_FOUND" };
+    }
+    const worker = workerRepository.findById(workerId);
+    if (!worker) {
+      return { success: false, error: "WORKER_NOT_FOUND" };
+    }
+
+    const now = new Date().toISOString();
+
+    const intervention = manualInterventionRepository.create({
+      order_id: orderId,
+      intervention_type: "skip_worker",
+      dispatcher_name: options.dispatcher_name || null,
+      reason: options.reason || "跳过该家政员",
+      before_worker_id: workerId,
+      after_worker_id: null,
+      created_at: now,
+    });
+
+    orderRepository.markManualIntervention(orderId);
+
+    manualInterventionRepository.createSkippedWorker({
+      order_id: orderId,
+      worker_id: workerId,
+      intervention_id: intervention.id,
+      skip_reason: options.reason || "跳过该家政员",
+      created_at: now,
+    });
+
+    const skippedIds = getSkippedWorkerIdsByOrder(orderId);
+    const candidates = getCandidatesWithScores(order, skippedIds);
+    const availableCandidates = candidates.filter((c) => c.available);
+
+    return {
+      success: true,
+      intervention,
+      skipped_worker: {
+        worker_id: workerId,
+        worker_name: worker.name,
+        skip_reason: options.reason || "跳过该家政员",
+      },
+      remaining_candidates: availableCandidates.length,
+      total_candidates: candidates.length,
+    };
+  },
+
+  manualRedispatch(orderId, options = {}) {
+    const order = orderRepository.findById(orderId);
+    if (!order) {
+      return { success: false, error: "ORDER_NOT_FOUND" };
+    }
+    if (["completed", "cancelled", "in_service"].includes(order.status)) {
+      return { success: false, error: "INVALID_ORDER_STATUS_FOR_REDISPATCH" };
+    }
+
+    const now = new Date().toISOString();
+    const beforeWorkerId = order.assigned_worker_id || null;
+
+    if (order.assigned_worker_id) {
+      const record = dispatchRecordRepository.findLatestForOrderAndWorker(
+        order.id,
+        order.assigned_worker_id,
+      );
+      if (record && !record.response_status) {
+        dispatchRecordRepository.update(record.id, {
+          responded_at: now,
+          response_status: "rejected",
+          is_timeout: 0,
+        });
+      }
+    }
+
+    const newCount = (order.redispatched_count || 0) + 1;
+    orderRepository.update(order.id, {
+      status: "redispatched",
+      redispatched_count: newCount,
+      assigned_worker_id: null,
+    });
+
+    const skippedIds = getSkippedWorkerIdsByOrder(orderId);
+    const candidates = getCandidatesWithScores(order, skippedIds);
+    const availableCandidates = candidates.filter((c) => c.available);
+
+    if (availableCandidates.length === 0) {
+      return {
+        success: false,
+        error: "NO_AVAILABLE_WORKER",
+        redispatched: true,
+        redispatched_count: newCount,
+        total_candidates: candidates.length,
+      };
+    }
+
+    const chosen = availableCandidates[0];
+    const isCrossDistrict = !chosen.isSameDistrict;
+
+    const intervention = manualInterventionRepository.create({
+      order_id: orderId,
+      intervention_type: "manual_redispatch",
+      dispatcher_name: options.dispatcher_name || null,
+      reason: options.reason || "手动改派",
+      before_worker_id: beforeWorkerId,
+      after_worker_id: chosen.worker.id,
+      created_at: now,
+    });
+
+    orderRepository.markManualIntervention(orderId);
+
+    dispatchRecordRepository.create({
+      order_id: order.id,
+      worker_id: chosen.worker.id,
+      dispatched_at: now,
+      response_status: null,
+      is_timeout: 0,
+      is_cross_district: isCrossDistrict ? 1 : 0,
+      is_manual_dispatch: 1,
+      intervention_id: intervention.id,
+    });
+
+    const updatedOrder = orderRepository.update(order.id, {
+      status: "dispatched",
+      assigned_worker_id: chosen.worker.id,
+      dispatched_at: now,
+      redispatched_count: newCount,
+    });
+
+    return {
+      success: true,
+      order: updatedOrder,
+      intervention,
+      redispatched: true,
+      redispatched_count: newCount,
+      dispatched_to: {
+        worker_id: chosen.worker.id,
+        worker_name: chosen.worker.name,
+        worker_district_name: chosen.districtName,
+        score: Number(chosen.score.toFixed(2)),
+        is_cross_district: isCrossDistrict,
+        distance_km: Number(chosen.distanceKm.toFixed(2)),
+      },
+    };
+  },
+
+  getInterventionHistory(orderId) {
+    const order = orderRepository.findById(orderId);
+    if (!order) {
+      return { success: false, error: "ORDER_NOT_FOUND" };
+    }
+    const interventions = manualInterventionRepository.findByOrderId(orderId);
+    const enriched = interventions.map((mi) => {
+      const skipped =
+        manualInterventionRepository.getSkippedWorkersByIntervention(mi.id);
+      return { ...mi, skipped_workers: skipped };
+    });
+    return {
+      success: true,
+      order,
+      interventions: enriched,
+      total: enriched.length,
+    };
+  },
+
+  listInterventions(options = {}) {
+    const interventions = manualInterventionRepository.findAll(options);
+    return {
+      success: true,
+      interventions,
+      total: interventions.length,
+    };
   },
 };
 

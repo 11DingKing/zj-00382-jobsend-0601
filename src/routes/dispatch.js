@@ -14,6 +14,8 @@ router.get("/orders/:orderId/candidates", (req, res) => {
     order: result.order,
     candidates: result.candidates,
     total: result.candidates.length,
+    skipped_workers: result.skipped_workers || [],
+    intervention_history: result.intervention_history || [],
   });
 });
 
@@ -61,6 +63,68 @@ router.post("/orders/:orderId/redispatch", (req, res) => {
   const result = dispatchService.redispatch(req.params.orderId, reason);
   if (!result.success) return fail(res, result.error, "", 400);
   success(res, result, "redispatched");
+});
+
+router.post("/orders/:orderId/manual-assign", (req, res) => {
+  const { worker_id, reason, dispatcher_name, force } = req.body || {};
+  if (!worker_id) {
+    return fail(res, "WORKER_ID_REQUIRED");
+  }
+  const result = dispatchService.manualAssignWorker(
+    req.params.orderId,
+    worker_id,
+    { reason, dispatcher_name, force: !!force },
+  );
+  if (!result.success) {
+    return fail(
+      res,
+      result.error,
+      result.collision_reasons ? result.collision_reasons.join(",") : "",
+      400,
+    );
+  }
+  success(res, result, "manual_assigned");
+});
+
+router.post("/orders/:orderId/skip-worker", (req, res) => {
+  const { worker_id, reason, dispatcher_name } = req.body || {};
+  if (!worker_id) {
+    return fail(res, "WORKER_ID_REQUIRED");
+  }
+  const result = dispatchService.skipWorker(req.params.orderId, worker_id, {
+    reason,
+    dispatcher_name,
+  });
+  if (!result.success) return fail(res, result.error, "", 400);
+  success(res, result, "worker_skipped");
+});
+
+router.post("/orders/:orderId/manual-redispatch", (req, res) => {
+  const { reason, dispatcher_name } = req.body || {};
+  const result = dispatchService.manualRedispatch(req.params.orderId, {
+    reason,
+    dispatcher_name,
+  });
+  if (!result.success) return fail(res, result.error, "", 400);
+  success(res, result, "manual_redispatched");
+});
+
+router.get("/orders/:orderId/interventions", (req, res) => {
+  const result = dispatchService.getInterventionHistory(req.params.orderId);
+  if (!result.success) return fail(res, result.error, "", 404);
+  success(res, result);
+});
+
+router.get("/interventions", (req, res) => {
+  const { order_id, worker_id, intervention_type, district_id } = req.query;
+  const result = dispatchService.listInterventions({
+    orderId: order_id,
+    workerId: worker_id,
+    interventionType: intervention_type,
+    districtId: district_id,
+  });
+  if (!result.success) return fail(res, result.error, "", 400);
+  success(res, result);
 });
 
 router.post("/process-timeouts", (req, res) => {

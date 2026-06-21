@@ -3,6 +3,7 @@ const districtRepository =
   require("../repositories/districtRepository").districtRepository;
 const dispatchRecordRepository = require("../repositories/dispatchRecordRepository");
 const collisionRecordRepository = require("../repositories/collisionRecordRepository");
+const manualInterventionRepository = require("../repositories/manualInterventionRepository");
 const db = require("../db/connection");
 
 function msBetween(isoA, isoB) {
@@ -96,6 +97,101 @@ const statisticsService = {
 
     const collisionBreakdown = collisionRecordRepository.groupByReason();
 
+    const interventionTypeBreakdown =
+      manualInterventionRepository.getInterventionTypeBreakdown();
+    const districtInterventionStats =
+      manualInterventionRepository.getDistrictInterventionStats();
+
+    const manualDispatchRecords = db
+      .prepare(
+        `
+      SELECT dr.*, o.created_at AS order_created_at, o.district_id, o.service_type
+      FROM dispatch_records dr
+      JOIN orders o ON dr.order_id = o.id
+      WHERE dr.is_manual_dispatch = 1
+      ORDER BY dr.dispatched_at
+    `,
+      )
+      .all();
+
+    const autoDispatchRecords = db
+      .prepare(
+        `
+      SELECT dr.*, o.created_at AS order_created_at, o.district_id, o.service_type
+      FROM dispatch_records dr
+      JOIN orders o ON dr.order_id = o.id
+      WHERE dr.is_manual_dispatch = 0
+      ORDER BY dr.dispatched_at
+    `,
+      )
+      .all();
+
+    function calcDispatchMetrics(records) {
+      const total = records.length;
+      const accepted = records.filter(
+        (r) => r.response_status === "accepted",
+      ).length;
+      const rejected = records.filter(
+        (r) => r.response_status === "rejected",
+      ).length;
+      const timeout = records.filter((r) => r.is_timeout).length;
+      const acceptanceRate = total > 0 ? (accepted / total) * 100 : 0;
+
+      const avgResponseMinutes = (() => {
+        const acceptedOnes = records.filter(
+          (r) =>
+            r.response_status === "accepted" &&
+            r.dispatched_at &&
+            r.responded_at,
+        );
+        if (!acceptedOnes.length) return 0;
+        const totalMs = acceptedOnes.reduce(
+          (s, r) => s + msBetween(r.dispatched_at, r.responded_at),
+          0,
+        );
+        return totalMs / acceptedOnes.length / 60000;
+      })();
+
+      return {
+        total_dispatches: total,
+        accepted,
+        rejected,
+        timeout,
+        acceptance_rate: Number(acceptanceRate.toFixed(2)),
+        avg_response_minutes: Number(avgResponseMinutes.toFixed(2)),
+      };
+    }
+
+    const manualMetrics = calcDispatchMetrics(manualDispatchRecords);
+    const autoMetrics = calcDispatchMetrics(autoDispatchRecords);
+
+    const intervenedOrders = db
+      .prepare(
+        `
+      SELECT o.*, d.name AS district_name
+      FROM orders o
+      LEFT JOIN districts d ON o.district_id = d.id
+      WHERE o.has_manual_intervention = 1
+      ORDER BY o.created_at DESC
+    `,
+      )
+      .all();
+
+    const intervenedCompleted = intervenedOrders.filter(
+      (o) => o.status === "completed",
+    );
+    const allCompleted = allOrders.filter((o) => o.status === "completed");
+
+    const avgCompletionMinutes = (orders) => {
+      const withDuration = orders.filter((o) => o.actual_duration_minutes);
+      if (!withDuration.length) return 0;
+      const total = withDuration.reduce(
+        (s, o) => s + o.actual_duration_minutes,
+        0,
+      );
+      return total / withDuration.length;
+    };
+
     return {
       summary: {
         total_orders: totalOrders,
@@ -129,6 +225,51 @@ const statisticsService = {
         total_collision_prevented: collisionCount,
         breakdown: collisionBreakdown,
       },
+      manual_intervention_metrics: {
+        total_interventions: interventionTypeBreakdown.reduce(
+          (s, t) => s + t.count,
+          0,
+        ),
+        intervened_orders: intervenedOrders.length,
+        intervention_rate:
+          totalOrders > 0
+            ? Number(((intervenedOrders.length / totalOrders) * 100).toFixed(2))
+            : 0,
+        by_type: interventionTypeBreakdown,
+        manual_vs_auto: {
+          manual: manualMetrics,
+          auto: autoMetrics,
+        },
+        completion_comparison: {
+          intervened_completed: intervenedCompleted.length,
+          intervened_completion_rate:
+            intervenedOrders.length > 0
+              ? Number(
+                  (
+                    (intervenedCompleted.length / intervenedOrders.length) *
+                    100
+                  ).toFixed(2),
+                )
+              : 0,
+          all_completed: allCompleted.length,
+          all_completion_rate: Number(completionRate.toFixed(2)),
+          avg_completion_minutes_intervened: Number(
+            avgCompletionMinutes(intervenedCompleted).toFixed(2),
+          ),
+          avg_completion_minutes_all: Number(
+            avgCompletionMinutes(allCompleted).toFixed(2),
+          ),
+        },
+        district_ranking: districtInterventionStats.map((d) => ({
+          district_id: d.district_id,
+          district_name: d.district_name,
+          intervention_count: d.intervention_count,
+          intervened_orders: d.intervened_orders,
+          manual_assign_count: d.manual_assign_count,
+          skip_count: d.skip_count,
+          manual_redispatch_count: d.manual_redispatch_count,
+        })),
+      },
       district_stats: districtCounts.map((d) => ({
         district_id: d.district_id,
         district_name: d.district_name,
@@ -144,6 +285,12 @@ const statisticsService = {
 
   getDistrictStatistics() {
     const districts = districtRepository.findAll();
+    const districtInterventionStats =
+      manualInterventionRepository.getDistrictInterventionStats();
+    const interventionMap = {};
+    districtInterventionStats.forEach((d) => {
+      interventionMap[d.district_id] = d;
+    });
 
     return districts.map((district) => {
       const orders = orderRepository.findAll({ districtId: district.id });
@@ -195,6 +342,34 @@ const statisticsService = {
         return order && order.district_id === district.id;
       }).length;
 
+      const intervenedOrders = orders.filter((o) => o.has_manual_intervention);
+      const interventionData = interventionMap[district.id] || {};
+
+      const manualDispatchCount = dispatchRecords.filter(
+        (r) => r.is_manual_dispatch,
+      ).length;
+      const manualAcceptedCount = dispatchRecords.filter(
+        (r) => r.is_manual_dispatch && r.response_status === "accepted",
+      ).length;
+      const manualAcceptanceRate =
+        manualDispatchCount > 0
+          ? (manualAcceptedCount / manualDispatchCount) * 100
+          : 0;
+
+      const completedOrders = orders.filter((o) => o.status === "completed");
+      const intervenedCompleted = intervenedOrders.filter(
+        (o) => o.status === "completed",
+      );
+      const avgCompletionMinutes = (list) => {
+        const withDuration = list.filter((o) => o.actual_duration_minutes);
+        if (!withDuration.length) return 0;
+        const total = withDuration.reduce(
+          (s, o) => s + o.actual_duration_minutes,
+          0,
+        );
+        return total / withDuration.length;
+      };
+
       return {
         district_id: district.id,
         district_name: district.name,
@@ -213,6 +388,48 @@ const statisticsService = {
           cross_district_dispatches: crossDistrictCount,
         },
         collision_prevented: collisionCount,
+        manual_intervention: {
+          total_interventions: interventionData.intervention_count || 0,
+          intervened_orders: intervenedOrders.length,
+          intervention_rate:
+            orders.length > 0
+              ? Number(
+                  ((intervenedOrders.length / orders.length) * 100).toFixed(2),
+                )
+              : 0,
+          manual_assign_count: interventionData.manual_assign_count || 0,
+          skip_count: interventionData.skip_count || 0,
+          manual_redispatch_count:
+            interventionData.manual_redispatch_count || 0,
+          manual_dispatch_attempts: manualDispatchCount,
+          manual_accepted_attempts: manualAcceptedCount,
+          manual_acceptance_rate: Number(manualAcceptanceRate.toFixed(2)),
+          completion_comparison: {
+            intervened_completed: intervenedCompleted.length,
+            intervened_completion_rate:
+              intervenedOrders.length > 0
+                ? Number(
+                    (
+                      (intervenedCompleted.length / intervenedOrders.length) *
+                      100
+                    ).toFixed(2),
+                  )
+                : 0,
+            all_completed: completedOrders.length,
+            all_completion_rate:
+              orders.length > 0
+                ? Number(
+                    ((completedOrders.length / orders.length) * 100).toFixed(2),
+                  )
+                : 0,
+            avg_completion_minutes_intervened: Number(
+              avgCompletionMinutes(intervenedCompleted).toFixed(2),
+            ),
+            avg_completion_minutes_all: Number(
+              avgCompletionMinutes(completedOrders).toFixed(2),
+            ),
+          },
+        },
       };
     });
   },
@@ -243,6 +460,28 @@ const statisticsService = {
         (r) => r.is_cross_district,
       ).length;
       const acceptanceRate = dispatched > 0 ? (accepted / dispatched) * 100 : 0;
+
+      const manualDispatches = records.filter(
+        (r) => r.is_manual_dispatch,
+      ).length;
+      const manualAccepted = records.filter(
+        (r) => r.is_manual_dispatch && r.response_status === "accepted",
+      ).length;
+      const manualAcceptanceRate =
+        manualDispatches > 0 ? (manualAccepted / manualDispatches) * 100 : 0;
+
+      const skippedRecords = manualInterventionRepository.findAll({
+        workerId: w.id,
+        interventionType: "skip_worker",
+      });
+      const timesSkipped = skippedRecords.length;
+
+      const assignedByManual = manualInterventionRepository
+        .findAll({
+          workerId: w.id,
+          interventionType: "manual_assign",
+        })
+        .filter((mi) => mi.after_worker_id === w.id).length;
 
       const activeOrders = orderRepository.findActiveOrdersByWorker(w.id);
       const completedOrders = orderRepository.findAll({
@@ -284,6 +523,13 @@ const statisticsService = {
           active_orders: activeOrders.length,
           completed_orders: completedOrders.length,
           total_service_minutes: totalActualMinutes,
+        },
+        manual_intervention_stats: {
+          times_assigned_manually: assignedByManual,
+          times_skipped: timesSkipped,
+          manual_dispatches: manualDispatches,
+          manual_accepted: manualAccepted,
+          manual_acceptance_rate: Number(manualAcceptanceRate.toFixed(2)),
         },
       };
     });

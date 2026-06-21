@@ -44,8 +44,9 @@ const dispatchRecordRepository = {
     db.prepare(
       `
       INSERT INTO dispatch_records (
-        id, order_id, worker_id, dispatched_at, responded_at, response_status, is_timeout, is_cross_district
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        id, order_id, worker_id, dispatched_at, responded_at, response_status,
+        is_timeout, is_cross_district, is_manual_dispatch, intervention_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
     ).run(
       id,
@@ -56,6 +57,8 @@ const dispatchRecordRepository = {
       data.response_status || null,
       data.is_timeout || 0,
       data.is_cross_district || 0,
+      data.is_manual_dispatch || 0,
+      data.intervention_id || null,
     );
     return this.findById(id);
   },
@@ -67,7 +70,8 @@ const dispatchRecordRepository = {
     db.prepare(
       `
       UPDATE dispatch_records SET
-        responded_at = ?, response_status = ?, is_timeout = ?, is_cross_district = ?
+        responded_at = ?, response_status = ?, is_timeout = ?, is_cross_district = ?,
+        is_manual_dispatch = ?, intervention_id = ?
       WHERE id = ?
     `,
     ).run(
@@ -75,6 +79,8 @@ const dispatchRecordRepository = {
       updated.response_status,
       updated.is_timeout,
       updated.is_cross_district || existing.is_cross_district || 0,
+      updated.is_manual_dispatch || existing.is_manual_dispatch || 0,
+      updated.intervention_id || existing.intervention_id || null,
       id,
     );
     return this.findById(id);
